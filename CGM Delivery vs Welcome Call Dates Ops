@@ -1,0 +1,182 @@
+-- ================================================================
+-- Analyze timeline of CGM delivery / installation 
+-- in relation to welcome call completion
+-- ================================================================
+
+with 
+
+-- ================================================================
+-- base: first confirmed bundle booking per patient
+-- ================================================================
+base as (
+    select *
+    from (
+        select
+            sb.userid as userid,                                -- from dwh_sugarfit.sugarfit_booking
+            sb.patientid as patientid,                          -- from dwh_sugarfit.sugarfit_booking
+            geo_city,                                           -- from dwh_sugarfit.sugarfit_booking join pincode_city_mapping
+            sb.rootproductcode as product_code,                 -- from dwh_sugarfit.sugarfit_booking
+            sb.bookingdate as pack_created,                     -- from dwh_sugarfit.sugarfit_booking
+            date(mp.expirydate) as expiry_date,                 -- from pk_curefitprod_sugarfit_albus.mp_bundle_orders
+            sb.cforderid as cforderid,                          -- from dwh_sugarfit.sugarfit_booking
+            mp.startdate as pack_start_date,                    -- from pk_curefitprod_sugarfit_albus.mp_bundle_orders
+            sb.rootbookingid as rootbookingid,                  -- from dwh_sugarfit.sugarfit_booking
+
+            -- welcome call completion date
+            case when welcome_call_status = 'completed'          -- from pk_curefitprod_sugarfit_subscription_manager.user_subscriptions
+                 then welcome_call_date end as wc_completion_date,
+
+            -- nux (onboarding start) date
+            case when us.onboarding_status = 'onboarding_start'  -- from pk_curefitprod_sugarfit_subscription_manager.user_subscriptions
+                 then us.onboarding_status_update_date end as nux_date,
+
+            -- classify city tier
+            case when lower(ops_city) not like 'tier%'           -- from pk_curefitprod_sugarfit_subscription_manager.pincode_city_mapping
+                 then 'tier 1'
+                 else 'tier 2 and tier 3' end as city_tier,
+
+            diagnostic_partner,                                 -- from pk_curefitprod_sugarfit_albus.bundle_product
+
+            -- rank for first booking
+            rank() over (
+                partition by sb.patientid
+                order by sb.bookingdate
+            ) as rn,
+
+            nfc_enabled                                         -- from pk_curefitprod_central_health_store.user_metric
+        from dwh_sugarfit.sugarfit_booking sb
+
+        -- user subscriptions (welcome call, onboarding)
+        left join pk_curefitprod_sugarfit_subscription_manager.user_subscriptions us
+               on us.cf_order_id = cast(sb.cforderid as bigint)
+              and us.created_on_date >= date '2023-01-01'
+
+        -- bundle orders (pack start, expiry)
+        left join pk_curefitprod_sugarfit_albus.mp_bundle_orders mp
+               on mp.bookingid = sb.bookingid
+
+        -- bundle product details
+        inner join pk_curefitprod_sugarfit_albus.bundle_product bp
+                on mp.orderproductcodes = bp.productcode
+
+        -- pincode → city mapping
+        left join pk_curefitprod_sugarfit_subscription_manager.pincode_city_mapping d
+               on us.pincode = d.pincode
+
+        -- latest nfc-enabled status per user
+        left join (
+            select user_id,
+                   case when value = 'true'  then 'yes'
+                        when value = 'false' then 'no'
+                        else 'unknown' end as nfc_enabled
+            from (
+                select user_id,
+                       value,
+                       rank() over (
+                           partition by user_id
+                           order by created_on desc
+                       ) as rk
+                from pk_curefitprod_central_health_store.user_metric
+                where metric_id = 793
+                  and deleted_on_pk_epoch is null
+                  and created_on_date >= date '2023-01-01'
+            )
+            where rk = 1
+        ) f on sb.userid = cast(f.user_id as varchar)
+
+        -- filters for valid confirmed bundle bookings
+        where sb.categorycode = 'bundle'
+          and bookingstatus = 'confirmed'
+          and sb.bookingdate >= date '2023-01-01'
+          and bp.istrialproduct = 0
+          and bp.tenant = 'sugarfit'
+          and (
+                lower(bp.productspecs_target) not like '%gestational-diabetes%'
+                or bp.productspecs_target is null
+              )
+          and rootproductcode <> 'sugarfit_trial'
+          and rootproductcode not like '%rct%'
+          and mp.status = 'confirmed'
+          and (internal_user is null or internal_user = 0)
+          and bp.duration >= 90
+    )
+    where rn = 1
+      and date_diff(
+          'day',
+          date(pack_created),
+          current_date - interval '1' day
+      ) <= 120
+),
+
+-- ================================================================
+-- first_order: attach first confirmed device order for the root booking
+-- ================================================================
+first_order as (
+    select
+        a.rootbookingid,                                        -- from pk_curefitprod_sugarfit_albus.booking
+        a.id as device_bookingid,                               -- from pk_curefitprod_sugarfit_albus.booking
+        b.id as order_id,                                       -- from pk_curefitprod_sugarfit_albus.device_orders
+        delivery_date as cgm_delivery,                          -- from pk_curefitprod_sugarfit_albus.device_orders
+        c.applied_time                                          -- from pk_curefitprod_central_health_store.user_device
+    from (
+        -- confirmed device bookings for root booking
+        select rootbookingid, id
+        from pk_curefitprod_sugarfit_albus.booking
+        where rootbookingid in (select distinct rootbookingid from base)
+          and categorycode = 'device'
+          and status = 'confirmed'
+    ) a
+    left join (
+        -- device orders with delivery date
+        select bookingid, id, delivery_date
+        from pk_curefitprod_sugarfit_albus.device_orders
+        where createdat_date >= date '2023-01-01'
+    ) b on a.id = b.bookingid
+    left join (
+        -- user device applied/installation time
+        select order_id, min(applied_time) as applied_time
+        from pk_curefitprod_central_health_store.user_device
+        where created_on_date >= date '2023-01-01'
+          and deleted_on is null
+        group by 1
+    ) c on cast(c.order_id as varchar) = cast(b.id as varchar)
+)
+
+-- ================================================================
+-- final output: count distinct users by city tier + pack start date
+-- ================================================================
+select
+    date(a.pack_start_date) as pack_start_date,                 -- from base (mp_bundle_orders)
+    city_tier,                                                  -- from base (pincode_city_mapping)
+    count(distinct a.userid) as total_users,                    -- from base (sugarfit_booking)
+
+    -- cgm delivered before welcome call
+    count(distinct case
+                       when b.cgm_delivery is not null           -- from first_order (device_orders)
+                        and b.cgm_delivery < a.wc_completion_date
+                       then a.userid end) as cgm_delivery_before_wc,
+
+    -- cgm delivered after welcome call
+    count(distinct case
+                       when b.cgm_delivery is not null
+                        and b.cgm_delivery > a.wc_completion_date
+                       then a.userid end) as cgm_delivery_after_wc,
+
+    -- cgm applied before welcome call
+    count(distinct case
+                       when b.applied_time is not null           -- from first_order (user_device)
+                        and b.applied_time < a.wc_completion_date
+                       then a.userid end) as cgm_applied_before_wc,
+
+    -- cgm applied after welcome call
+    count(distinct case
+                       when b.applied_time is not null
+                       and b.applied_time > a.wc_completion_date
+                       then a.userid end) as cgm_applied_after_wc
+
+from base a
+left join first_order b
+       on a.rootbookingid = b.rootbookingid
+where date(a.pack_start_date) <= current_date
+group by a.pack_start_date, 2
+order by a.pack_start_date desc, 2;
