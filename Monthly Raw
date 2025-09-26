@@ -1,0 +1,461 @@
+-- ================================================================
+-- main query: sugarfit onboarding journey tracking 
+-- (city, tier, device, diagnostics, doctor calls)
+-- ================================================================
+
+with 
+
+-- ================================================================
+-- base: first confirmed bundle booking per patient in last 120 days
+-- ================================================================
+base as (
+    select *
+    from (
+        select
+            sb.userid as userid,                                 -- from sugarfit_booking
+            sb.patientid as patientid,                           -- from sugarfit_booking
+            sb.rootproductcode as product_code,                  -- from sugarfit_booking
+            sb.bookingdate as pack_created,                      -- from sugarfit_booking
+            date(mp.expirydate) as expiry_date,                  -- from mp_bundle_orders
+            sb.cforderid as cforderid,                           -- from sugarfit_booking
+            mp.startdate as pack_start_date,                     -- from mp_bundle_orders
+            sb.rootbookingid as rootbookingid,                   -- from sugarfit_booking
+            geo_city,                                            -- from sugarfit_booking
+
+            -- if welcome call completed, take completion date
+            case 
+                when welcome_call_status = 'completed' 
+                     then welcome_call_date
+            end as wc_completion_date,                           -- from sugarfit_booking
+
+            -- if onboarding started, take onboarding update date
+            case 
+                when us.onboarding_status = 'onboarding_start'
+                     then us.onboarding_status_update_date
+                else null
+            end as nux_date,                                     -- from user_subscriptions
+
+            -- classify city tier based on ops_city field
+            case 
+                when lower(ops_city) not like 'tier%'
+                     and ops_city is not null
+                     and ops_city <> 'unknown'
+                then 'tier 1'
+                else 'tier 2 and tier 3'
+            end as city_tier,                                    -- derived from ops_city
+
+            diagnostic_partner,                                  -- from sugarfit_booking
+
+            rank() over (
+                partition by sb.patientid
+                order by sb.bookingdate
+            ) as rn,                                             -- derived rank per patient
+
+            nfc_enabled                                          -- from user_metric join below
+
+        from dwh_sugarfit.sugarfit_booking sb
+
+        -- join subscription info
+        left join pk_curefitprod_sugarfit_subscription_manager.user_subscriptions us
+               on us.cf_order_id = cast(sb.cforderid as bigint)
+              and us.created_on_date >= date '2023-01-01'
+
+        -- join bundle order info
+        left join pk_curefitprod_sugarfit_albus.mp_bundle_orders mp
+               on mp.bookingid = sb.bookingid
+
+        -- join product info
+        inner join pk_curefitprod_sugarfit_albus.bundle_product bp
+                on mp.orderproductcodes = bp.productcode
+
+        -- join city mapping
+        left join pk_curefitprod_sugarfit_subscription_manager.pincode_city_mapping d
+               on us.pincode = d.pincode
+
+        -- join latest nfc-enabled status from user_metric
+        left join (
+            select
+                user_id,
+                case 
+                    when value = 'true'  then 'yes'
+                    when value = 'false' then 'no'
+                    else 'unknown'
+                end as nfc_enabled
+            from (
+                select
+                    user_id,
+                    value,
+                    rank() over (
+                        partition by user_id
+                        order by created_on desc
+                    ) as rk
+                from pk_curefitprod_central_health_store.user_metric
+                where metric_id = 793
+                  and deleted_on_pk_epoch is null
+                  and created_on_date >= date '2023-01-01'
+            )
+            where rk = 1    -- keep latest record per user
+        ) f
+          on sb.userid = cast(f.user_id as varchar)
+
+        -- booking filters
+        where sb.categorycode = 'bundle'
+          and bookingstatus = 'confirmed'
+          and sb.bookingdate >= date '2023-01-01'
+          and bp.istrialproduct = 0
+          and bp.tenant = 'sugarfit'
+          and (
+                lower(bp.productspecs_target) not like '%gestational-diabetes%'
+                or bp.productspecs_target is null
+              )
+          and rootproductcode <> 'sugarfit_trial'
+          and rootproductcode not like '%rct%'
+          and mp.status = 'confirmed'
+          and (internal_user is null or internal_user = 0)
+          and bp.duration >= 90
+    )
+    where rn = 1   -- take first booking per patient
+      and date_diff(
+            'day',
+            date(pack_created),
+            current_date - interval '1' day
+          ) <= 120   -- only bookings in last 120 days
+),
+
+-- ================================================================
+-- first_order: first confirmed device order linked to those bookings
+-- ================================================================
+first_order as (
+    select
+        a.rootbookingid,                       -- from booking
+        a.id as device_bookingid,              -- from booking
+        b.id as order_id,                      -- from device_orders
+        delivery_date as cgm_delivery,         -- from device_orders
+        c.applied_time                         -- from user_device
+    from (
+        select rootbookingid, id
+        from pk_curefitprod_sugarfit_albus.booking
+        where rootbookingid in (select distinct rootbookingid from base)
+          and categorycode = 'device'
+          and status = 'confirmed'
+    ) a
+    left join (
+        select bookingid, id, delivery_date
+        from pk_curefitprod_sugarfit_albus.device_orders
+        where createdat_date >= date '2023-01-01'
+    ) b
+      on a.id = b.bookingid
+    left join (
+        select order_id, min(applied_time) as applied_time
+        from pk_curefitprod_central_health_store.user_device
+        where created_on_date >= date '2023-01-01'
+          and deleted_on is null
+        group by 1
+    ) c
+      on cast(c.order_id as varchar) = cast(b.id as varchar)
+),
+
+-- ================================================================
+-- doctor_call_completion: earliest completed doctor consult
+-- ================================================================
+doctor_call_completion as (
+    select
+        patientid,                              -- from appointment_schedule
+        min(starttime) as dc_completion_date    -- from appointment_schedule
+    from pk_curefitprod_sugarfit_albus.appointment_schedule
+    where orderproductcodes = 'sugar001'
+      and status = 'completed'
+      and patientid in (select patientid from base)
+    group by 1
+),
+
+-- ================================================================
+-- diagnostics: first diagnostic report per user
+-- ================================================================
+diagnostics as (
+    select
+        user_id, 
+        date(report_generation_time) as onboarding_diagnostic_report_gen_date
+    from (
+        select distinct
+            b.report_generation_time,                   -- from user_reports
+            cast(b.user_id as varchar) as user_id,      -- from user_reports
+            rank() over (
+                partition by b.user_id
+                order by report_generation_time
+            ) as report_rk
+        from pk_curefitprod_central_health_store.user_metric a
+        left join pk_curefitprod_central_health_store.user_reports b
+               on a.source_reference_id = b.reference_id
+        where a.metric_id = 18
+          and a.deleted_on_pk_epoch is null
+          and b.deleted_on_pk_epoch is null
+          and a.created_on_date >= date '2023-01-01'
+          and b.created_on_date >= date '2023-01-01'
+          and cast(b.user_id as varchar) in (select userid from base)
+    )
+    where report_rk = 1
+),
+
+-- ================================================================
+-- cgm_benefit: identify which products include device benefit
+-- ================================================================
+cgm_benefit as (
+    select distinct productcode, offercategorycode
+    from pk_curefitprod_sugarfit_albus.product_benefits pb
+    where offercategorycode = 'device'
+),
+
+-- ================================================================
+-- masterbase_raw: merge base + device + diagnostics + doctor call
+-- ================================================================
+masterbase_raw as (
+    select
+        a.*,                                        -- all from base
+        e.cgm_delivery,                             -- from first_order
+        e.applied_time as cgm_applied_time,         -- from first_order
+        l.onboarding_diagnostic_report_gen_date,    -- from diagnostics
+        o.dc_completion_date,                       -- from doctor_call_completion
+
+        -- time lag metrics (days/hours between events)
+        date_diff('day', date(a.pack_start_date), date(nux_date)) as start_to_nux_diff,
+        date_diff('day', date(nux_date), date(wc_completion_date)) as nux_to_wc_diff,
+        date_diff('day', date(wc_completion_date), date(cgm_delivery)) as wc_to_cgm_delivery_diff,
+        date_diff('day', date(cgm_delivery), date(applied_time)) as cgm_delivery_to_installation_diff,
+        date_diff('day', date(nux_date), date(onboarding_diagnostic_report_gen_date)) as nux_to_diagnostic_diff,
+        date_diff('day', date(pack_created), date(a.pack_start_date)) as pack_created_to_start_days,
+        date_diff('hour', pack_created, nux_date) as pack_created_nux_compl_hr_diff,
+        date_diff('day', date(onboarding_diagnostic_report_gen_date), date(dc_completion_date)) as diagnostics_to_dc_diff,
+        date_diff('day', date(a.pack_start_date), date(dc_completion_date)) as start_to_dc_diff,
+        date_diff('day', date(nux_date), date(cgm_delivery)) as nux_to_cgm_delivery_diff,
+
+        date_trunc('month', date(pack_created)) as created_month, -- derived month of booking
+
+        case 
+            when m.productcode is not null then 'yes'
+            else null
+        end as cgm_benefit                           -- from cgm_benefit
+    from base a
+    left join first_order e
+           on a.rootbookingid = e.rootbookingid
+    left join diagnostics l
+           on a.userid = l.user_id
+    left join doctor_call_completion o
+           on a.patientid = o.patientid
+    left join cgm_benefit m
+           on a.product_code = m.productcode
+),
+
+-- ================================================================
+-- masterbase_all_city: duplicate rows for city-level vs all-city view
+-- ================================================================
+masterbase_all_city as (
+    select distinct
+        pack_created,
+        city_tier,
+        concat('b. ', geo_city) as geo_city,              -- original city
+        userid,
+        pack_start_date,
+        nux_date,
+        wc_completion_date,
+        cgm_delivery,
+        cgm_benefit,
+        cgm_applied_time,
+        onboarding_diagnostic_report_gen_date,
+        dc_completion_date
+    from masterbase_raw
+    where date_trunc('month', pack_created) >= date_trunc('month', current_date - interval '3' month)
+
+    union all
+
+    select distinct
+        pack_created,
+        city_tier,
+        'a. all city' as geo_city,                        -- aggregated bucket
+        userid,
+        pack_start_date,
+        nux_date,
+        wc_completion_date,
+        cgm_delivery,
+        cgm_benefit,
+        cgm_applied_time,
+        onboarding_diagnostic_report_gen_date,
+        dc_completion_date
+    from masterbase_raw
+    where date_trunc('month', pack_created) >= date_trunc('month', current_date - interval '3' month)
+),
+
+-- ================================================================
+-- masterbase: duplicate rows for tier-level vs all-tier view
+-- ================================================================
+masterbase as (
+    select distinct
+        pack_created,
+        concat('b. ', city_tier) as city_tier,            -- actual tier
+        geo_city,
+        userid,
+        pack_start_date,
+        nux_date,
+        wc_completion_date,
+        cgm_delivery,
+        cgm_benefit,
+        cgm_applied_time,
+        onboarding_diagnostic_report_gen_date,
+        dc_completion_date
+    from masterbase_all_city
+    where date_trunc('month', pack_created) >= date_trunc('month', current_date - interval '3' month)
+
+    union all
+
+    select distinct
+        pack_created,
+        'a. all tier' as city_tier,                       -- aggregated bucket
+        geo_city,
+        userid,
+        pack_start_date,
+        nux_date,
+        wc_completion_date,
+        cgm_delivery,
+        cgm_benefit,
+        cgm_applied_time,
+        onboarding_diagnostic_report_gen_date,
+        dc_completion_date
+    from masterbase_all_city
+    where date_trunc('month', pack_created) >= date_trunc('month', current_date - interval '3' month)
+)
+
+-- ================================================================
+-- final output: month-wise onboarding funnel counts
+-- ================================================================
+select
+    case
+        when date_trunc('month', pack_created) = date_trunc('month', current_date)
+        then 'a.mtd'  -- current month
+        else concat(
+                 'm-',
+                 cast(
+                     date_diff(
+                         'month',
+                         date_trunc('month', pack_created),
+                         date_trunc('month', current_date)
+                     ) as varchar
+                 )
+             )        -- prior months (m-1, m-2, etc.)
+    end as particulars,
+
+    geo_city,         -- from masterbase_all_city/masterbase
+    city_tier,        -- derived above
+
+    count(userid) as users_onboarded,   
+
+    count(case when pack_start_date < current_date
+               then userid end) as users_started_journey,
+
+    count(case when pack_start_date < current_date
+                  and nux_date is not null
+               then userid end) as nux_completed,
+
+    count(case when pack_start_date < current_date
+                  and nux_date is not null
+                  and wc_completion_date is not null
+               then userid end) as wc_completed,
+
+    count(case when pack_start_date < current_date
+                  and nux_date is not null
+                  and wc_completion_date is null
+               then userid end) as wc_pending,
+
+    count(case when pack_start_date < current_date
+                  and nux_date is not null
+                  and cgm_delivery is not null
+                  and cgm_benefit is not null
+               then userid end) as cgm_delivered,
+
+    count(case when pack_start_date < current_date
+                  and nux_date is not null
+                  and cgm_delivery is null
+                  and cgm_benefit is not null
+               then userid end) as cgm_not_delivered,
+
+    count(case when pack_start_date < current_date
+                  and nux_date is not null
+                  and cgm_delivery is not null
+                  and cgm_applied_time is not null
+                  and cgm_benefit is not null
+               then userid end) as cgm_installed,
+
+    count(case when pack_start_date < current_date
+                  and nux_date is not null
+                  and cgm_delivery is not null
+                  and cgm_applied_time is null
+                  and cgm_benefit is not null
+               then userid end) as cgm_not_installed,
+
+    count(case when pack_start_date < current_date
+                  and nux_date is not null
+                  and onboarding_diagnostic_report_gen_date is not null
+               then userid end) as diagnostics_completed,
+
+    count(case when pack_start_date < current_date
+                  and nux_date is not null
+                  and onboarding_diagnostic_report_gen_date is null
+               then userid end) as diagnostics_incomplete,
+
+    count(case when pack_start_date < current_date
+                  and nux_date is not null
+                  and onboarding_diagnostic_report_gen_date is not null
+                  and dc_completion_date is not null
+               then userid end) as doctor_consult_complete,
+
+    count(case when pack_start_date < current_date
+                  and nux_date is not null
+                  and onboarding_diagnostic_report_gen_date is not null
+                  and dc_completion_date is null
+               then userid end) as doctor_consult_incomplete
+
+from masterbase
+where date_trunc('month', pack_created) >= date_trunc('month', current_date - interval '3' month)
+group by date_trunc('month', pack_created), 2, 3
+order by 1 desc, 2, 3;
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
